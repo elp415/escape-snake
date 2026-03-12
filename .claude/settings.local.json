@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pnpm init)",
+      "Bash(pnpm add:*)",
+      "Bash(pnpm approve-builds:*)"
+    ]
+  }
+}

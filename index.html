@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reverse Snake - Escape the Maze!</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    body {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      background: #1a1a2e;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    }
+    #gameContainer {
+      text-align: center;
+    }
+    h1 {
+      color: #eee;
+      margin-bottom: 10px;
+    }
+    #controls {
+      color: #aaa;
+      margin-bottom: 10px;
+      font-size: 14px;
+    }
+    canvas {
+      border: 3px solid #4a4a6a;
+      border-radius: 5px;
+    }
+    #status {
+      color: #eee;
+      margin-top: 10px;
+      font-size: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div id="gameContainer">
+    <h1>Escape the Snake!</h1>
+    <div id="controls">Controls: WASD or YGHJ | R to restart</div>
+    <canvas id="gameCanvas"></canvas>
+    <div id="status"></div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

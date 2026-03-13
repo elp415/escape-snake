@@ -7,6 +7,21 @@ const MAZE_WIDTH = 35;
 const MAZE_HEIGHT = 25;
 const BASE_SPEED = 100;
 
+// Direction constants
+const CARDINAL_DIRECTIONS = [
+  { x: 0, y: -1 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 1, y: 0 }
+] as const;
+
+const MAZE_CARVE_DIRECTIONS = [
+  { dx: 0, dy: -2 }, { dx: 0, dy: 2 }, { dx: -2, dy: 0 }, { dx: 2, dy: 0 }
+] as const;
+
+// Performance/timing constants
+const COLLISION_COOLDOWN_MS = 500;
+const PATH_UPDATE_INTERVAL_MS = 200;
+const SNAKE_FOLLOW_DIST_SQ = 0.64;  // 0.8^2
+const COLLISION_RADIUS_SQ = 0.49;   // 0.7^2
+
 canvas.width = MAZE_WIDTH * CELL_SIZE;
 canvas.height = MAZE_HEIGHT * CELL_SIZE;
 
@@ -20,6 +35,75 @@ interface Position {
 let maze: number[][] = [];
 let START: Position = { x: 1, y: 1 };
 let START2: Position = { x: 1, y: MAZE_HEIGHT - 2 };
+
+// Unified BFS search - O(n) using parent map instead of O(n²) path copying
+interface BfsResult {
+  path: Position[];      // Path from start to target (for pathfinding mode)
+  farthest: Position;    // Farthest reachable position (for spawn finding mode)
+  distance: number;      // Distance to farthest position
+}
+
+function bfsSearch(
+  start: Position,
+  target: Position | null,
+  avoidPositions: Set<string> = new Set(),
+  excludePositions: Position[] = []
+): BfsResult {
+  const parent = new Map<string, string>();
+  const startKey = `${start.x},${start.y}`;
+  parent.set(startKey, '');
+
+  const queue: Position[] = [start];
+  let queueIndex = 0;  // O(1) dequeue instead of shift()
+
+  let farthest: Position = start;
+  let maxDist = 0;
+
+  const excludeSet = new Set(excludePositions.map(p => `${p.x},${p.y}`));
+
+  while (queueIndex < queue.length) {
+    const current = queue[queueIndex++];
+    const currentKey = `${current.x},${current.y}`;
+
+    // Found target - reconstruct path
+    if (target && current.x === target.x && current.y === target.y) {
+      const path: Position[] = [];
+      let key = currentKey;
+      while (parent.get(key) !== '') {
+        const [x, y] = key.split(',').map(Number);
+        path.unshift({ x, y });
+        key = parent.get(key)!;
+      }
+      return { path, farthest: current, distance: path.length };
+    }
+
+    for (const dir of CARDINAL_DIRECTIONS) {
+      const newX = current.x + dir.x;
+      const newY = current.y + dir.y;
+      const key = `${newX},${newY}`;
+
+      if (
+        newX >= 0 && newX < MAZE_WIDTH &&
+        newY >= 0 && newY < MAZE_HEIGHT &&
+        maze[newY][newX] === 0 &&
+        !parent.has(key) &&
+        !avoidPositions.has(key)
+      ) {
+        parent.set(key, currentKey);
+        queue.push({ x: newX, y: newY });
+
+        // Track farthest valid position for spawn mode
+        const dist = queue.length;
+        if (dist > maxDist && !excludeSet.has(key)) {
+          maxDist = dist;
+          farthest = { x: newX, y: newY };
+        }
+      }
+    }
+  }
+
+  return { path: [], farthest, distance: maxDist };
+}
 
 function generateMaze(): number[][] {
   // Initialize maze with all walls
@@ -35,14 +119,8 @@ function generateMaze(): number[][] {
   function carve(x: number, y: number) {
     grid[y][x] = 0;
 
-    const directions = [
-      { dx: 0, dy: -2 },
-      { dx: 0, dy: 2 },
-      { dx: -2, dy: 0 },
-      { dx: 2, dy: 0 },
-    ];
-
     // Shuffle directions
+    const directions = [...MAZE_CARVE_DIRECTIONS];
     for (let i = directions.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [directions[i], directions[j]] = [directions[j], directions[i]];
@@ -277,76 +355,97 @@ class Snake {
 
   findPathToTarget(target: Position, avoidPositions: Set<string> = new Set()): Position[] {
     const start = { x: Math.round(this.head.x), y: Math.round(this.head.y) };
-    const end = target;
+    return bfsSearch(start, target, avoidPositions).path;
+  }
 
-    // BFS pathfinding
-    const queue: { pos: Position; path: Position[] }[] = [{ pos: start, path: [] }];
-    const visited = new Set<string>();
-    visited.add(`${start.x},${start.y}`);
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-
-      if (current.pos.x === end.x && current.pos.y === end.y) {
-        return current.path;
-      }
-
-      const directions = [
-        { x: 0, y: -1 },
-        { x: 0, y: 1 },
-        { x: -1, y: 0 },
-        { x: 1, y: 0 },
-      ];
-
-      for (const dir of directions) {
-        const newX = current.pos.x + dir.x;
-        const newY = current.pos.y + dir.y;
-        const key = `${newX},${newY}`;
-
-        if (
-          newX >= 0 &&
-          newX < MAZE_WIDTH &&
-          newY >= 0 &&
-          newY < MAZE_HEIGHT &&
-          maze[newY][newX] === 0 &&
-          !visited.has(key) &&
-          !avoidPositions.has(key)
-        ) {
-          visited.add(key);
-          queue.push({
-            pos: { x: newX, y: newY },
-            path: [...current.path, { x: newX, y: newY }],
-          });
+  findFleeTarget(players: Position[], avoidPositions: Set<string> = new Set()): Position {
+    // BFS from each player to compute distances, then pick the cell
+    // that maximizes min distance to any player
+    const distMaps: Map<string, number>[] = [];
+    for (const player of players) {
+      const distMap = new Map<string, number>();
+      const queue: Position[] = [player];
+      let idx = 0;
+      distMap.set(`${player.x},${player.y}`, 0);
+      while (idx < queue.length) {
+        const cur = queue[idx++];
+        const curDist = distMap.get(`${cur.x},${cur.y}`)!;
+        for (const dir of CARDINAL_DIRECTIONS) {
+          const nx = cur.x + dir.x;
+          const ny = cur.y + dir.y;
+          const key = `${nx},${ny}`;
+          if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT &&
+              maze[ny][nx] === 0 && !distMap.has(key) && !avoidPositions.has(key)) {
+            distMap.set(key, curDist + 1);
+            queue.push({ x: nx, y: ny });
+          }
         }
       }
+      distMaps.push(distMap);
     }
 
-    return [];
+    let best: Position = { x: Math.round(this.head.x), y: Math.round(this.head.y) };
+    let bestMinDist = 0;
+    const firstMap = distMaps[0];
+    for (const [key, d1] of firstMap) {
+      let minDist = d1;
+      for (let i = 1; i < distMaps.length; i++) {
+        minDist = Math.min(minDist, distMaps[i].get(key) ?? 0);
+      }
+      if (minDist > bestMinDist) {
+        bestMinDist = minDist;
+        const [x, y] = key.split(',').map(Number);
+        best = { x, y };
+      }
+    }
+    return best;
   }
 
   update(deltaTime: number, target: Position, avoidPositions: Set<string> = new Set()) {
     this.pathUpdateTimer += deltaTime;
 
-    // Update path every 200ms
-    if (this.pathUpdateTimer >= 200 || this.pathToPlayer.length === 0) {
+    if (this.pathUpdateTimer >= PATH_UPDATE_INTERVAL_MS || this.pathToPlayer.length === 0) {
       this.pathToPlayer = this.findPathToTarget(target, avoidPositions);
       this.pathUpdateTimer = 0;
     }
 
-    if (this.direction === null && this.pathToPlayer.length > 0) {
-      const nextPos = this.pathToPlayer[0];
-      const headX = Math.round(this.head.x);
-      const headY = Math.round(this.head.y);
+    if (this.direction === null) {
+      let nextPos: Position | null = null;
 
-      if (nextPos.x < headX) this.direction = 'left';
-      else if (nextPos.x > headX) this.direction = 'right';
-      else if (nextPos.y < headY) this.direction = 'up';
-      else if (nextPos.y > headY) this.direction = 'down';
+      if (this.pathToPlayer.length > 0) {
+        nextPos = this.pathToPlayer[0];
+      } else {
+        // Wander randomly when no flee path (e.g. already at optimal spot)
+        const headX = Math.round(this.head.x);
+        const headY = Math.round(this.head.y);
+        const neighbors: Position[] = [];
+        for (const dir of CARDINAL_DIRECTIONS) {
+          const nx = headX + dir.x;
+          const ny = headY + dir.y;
+          if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT &&
+              maze[ny][nx] === 0 && !avoidPositions.has(`${nx},${ny}`)) {
+            neighbors.push({ x: nx, y: ny });
+          }
+        }
+        if (neighbors.length > 0) {
+          nextPos = neighbors[Math.floor(Math.random() * neighbors.length)];
+        }
+      }
 
-      if (this.direction) {
-        this.targetX = nextPos.x;
-        this.targetY = nextPos.y;
-        this.pathToPlayer.shift();
+      if (nextPos) {
+        const headX = Math.round(this.head.x);
+        const headY = Math.round(this.head.y);
+
+        if (nextPos.x < headX) this.direction = 'left';
+        else if (nextPos.x > headX) this.direction = 'right';
+        else if (nextPos.y < headY) this.direction = 'up';
+        else if (nextPos.y > headY) this.direction = 'down';
+
+        if (this.direction) {
+          this.targetX = nextPos.x;
+          this.targetY = nextPos.y;
+          if (this.pathToPlayer.length > 0) this.pathToPlayer.shift();
+        }
       }
     }
 
@@ -388,15 +487,16 @@ class Snake {
         break;
     }
 
-    // Move segments
+    // Move segments - use squared distance comparison to avoid sqrt when not needed
     for (let i = this.segments.length - 1; i > 0; i--) {
       const prev = this.segments[i - 1];
       const curr = this.segments[i];
       const dx = prev.x - curr.x;
       const dy = prev.y - curr.y;
-      const dist = Math.sqrt(dx * dx + dy * dy);
+      const distSq = dx * dx + dy * dy;
 
-      if (dist > 0.8) {
+      if (distSq > SNAKE_FOLLOW_DIST_SQ) {
+        const dist = Math.sqrt(distSq);
         curr.x += (dx / dist) * moveAmount;
         curr.y += (dy / dist) * moveAmount;
       }
@@ -451,110 +551,60 @@ class Snake {
   }
 }
 
-function findSnakeSpawn(): Position {
-  // Use BFS to find all reachable positions and their distances from start
-  const distances = new Map<string, number>();
-  const queue: { pos: Position; dist: number }[] = [{ pos: START, dist: 0 }];
-  distances.set(`${START.x},${START.y}`, 0);
+function findSpawnFarFromPlayers(excludePositions: Position[] = []): Position {
+  // BFS from both player starts, tracking distances
+  const distFromP1 = new Map<string, number>();
+  const distFromP2 = new Map<string, number>();
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const directions = [
-      { x: 0, y: -1 },
-      { x: 0, y: 1 },
-      { x: -1, y: 0 },
-      { x: 1, y: 0 },
-    ];
-
-    for (const dir of directions) {
-      const newX = current.pos.x + dir.x;
-      const newY = current.pos.y + dir.y;
-      const key = `${newX},${newY}`;
-
-      if (
-        newX >= 0 &&
-        newX < MAZE_WIDTH &&
-        newY >= 0 &&
-        newY < MAZE_HEIGHT &&
-        maze[newY][newX] === 0 &&
-        !distances.has(key)
-      ) {
-        distances.set(key, current.dist + 1);
-        queue.push({ pos: { x: newX, y: newY }, dist: current.dist + 1 });
+  function bfsDistances(start: Position, distMap: Map<string, number>) {
+    const queue: Position[] = [start];
+    let idx = 0;
+    distMap.set(`${start.x},${start.y}`, 0);
+    while (idx < queue.length) {
+      const cur = queue[idx++];
+      const curDist = distMap.get(`${cur.x},${cur.y}`)!;
+      for (const dir of CARDINAL_DIRECTIONS) {
+        const nx = cur.x + dir.x;
+        const ny = cur.y + dir.y;
+        const key = `${nx},${ny}`;
+        if (nx >= 0 && nx < MAZE_WIDTH && ny >= 0 && ny < MAZE_HEIGHT &&
+            maze[ny][nx] === 0 && !distMap.has(key)) {
+          distMap.set(key, curDist + 1);
+          queue.push({ x: nx, y: ny });
+        }
       }
     }
   }
 
-  // Find the position with maximum distance from start
-  let maxDist = 0;
-  let farthestPos: Position = { x: MAZE_WIDTH - 2, y: MAZE_HEIGHT - 2 };
+  bfsDistances(START, distFromP1);
+  bfsDistances(START2, distFromP2);
 
-  for (const [key, dist] of distances) {
-    if (dist > maxDist) {
+  const excludeSet = new Set(excludePositions.map(p => `${p.x},${p.y}`));
+
+  // Pick position that maximizes min distance to either player
+  let best: Position = { x: MAZE_WIDTH - 2, y: MAZE_HEIGHT - 2 };
+  let bestMinDist = 0;
+
+  for (const [key, d1] of distFromP1) {
+    if (excludeSet.has(key)) continue;
+    const d2 = distFromP2.get(key) ?? 0;
+    const minDist = Math.min(d1, d2);
+    if (minDist > bestMinDist) {
+      bestMinDist = minDist;
       const [x, y] = key.split(',').map(Number);
-      // Don't spawn at player starts
-      if (!(x === START.x && y === START.y) &&
-          !(x === START2.x && y === START2.y)) {
-        maxDist = dist;
-        farthestPos = { x, y };
-      }
+      best = { x, y };
     }
   }
 
-  return farthestPos;
+  return best;
+}
+
+function findSnakeSpawn(): Position {
+  return findSpawnFarFromPlayers([START, START2]);
 }
 
 function findSecondSnakeSpawn(firstSnakePos: Position): Position {
-  // Find a position far from both players and the first snake
-  const distances = new Map<string, number>();
-  const queue: { pos: Position; dist: number }[] = [{ pos: START2, dist: 0 }];
-  distances.set(`${START2.x},${START2.y}`, 0);
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const directions = [
-      { x: 0, y: -1 },
-      { x: 0, y: 1 },
-      { x: -1, y: 0 },
-      { x: 1, y: 0 },
-    ];
-
-    for (const dir of directions) {
-      const newX = current.pos.x + dir.x;
-      const newY = current.pos.y + dir.y;
-      const key = `${newX},${newY}`;
-
-      if (
-        newX >= 0 &&
-        newX < MAZE_WIDTH &&
-        newY >= 0 &&
-        newY < MAZE_HEIGHT &&
-        maze[newY][newX] === 0 &&
-        !distances.has(key)
-      ) {
-        distances.set(key, current.dist + 1);
-        queue.push({ pos: { x: newX, y: newY }, dist: current.dist + 1 });
-      }
-    }
-  }
-
-  let maxDist = 0;
-  let farthestPos: Position = { x: MAZE_WIDTH - 2, y: 1 };
-
-  for (const [key, dist] of distances) {
-    if (dist > maxDist) {
-      const [x, y] = key.split(',').map(Number);
-      // Don't spawn at player starts or first snake position
-      if (!(x === START.x && y === START.y) &&
-          !(x === START2.x && y === START2.y) &&
-          !(x === firstSnakePos.x && y === firstSnakePos.y)) {
-        maxDist = dist;
-        farthestPos = { x, y };
-      }
-    }
-  }
-
-  return farthestPos;
+  return findSpawnFarFromPlayers([START, START2, firstSnakePos]);
 }
 
 class Game {
@@ -562,13 +612,29 @@ class Game {
   player2: Player;
   snake1: Snake;  // Plus snake (green) - adds health
   snake2: Snake;  // Minus snake (red) - drains health
-  gameState: 'playing' | 'lost' = 'playing';
+  gameState: 'playing' | 'question' = 'playing';
   keysHeld: Set<string> = new Set();
   lastTime: number = 0;
   survivalTime: number = 0;
   touchCooldown: Map<string, number> = new Map();  // Prevent instant repeated hits
+  level: number = 1;
+  loser: string = '';
+  questionA: number = 0;
+  questionB: number = 0;
+  questionAnswer: string = '';
+  questionWrong: boolean = false;
 
   constructor() {
+    // Initialize with dummy values - will be set by initializeGame()
+    this.player1 = null!;
+    this.player2 = null!;
+    this.snake1 = null!;
+    this.snake2 = null!;
+    this.initializeGame();
+    this.setupControls();
+  }
+
+  initializeGame() {
     maze = generateMaze();
     this.player1 = new Player(START.x, START.y, '#3498db', 'P1');
     this.player2 = new Player(START2.x, START2.y, '#9b59b6', 'P2');
@@ -576,7 +642,6 @@ class Game {
     this.snake1 = new Snake(snake1Spawn.x, snake1Spawn.y, 'plus');
     const snake2Spawn = findSecondSnakeSpawn(snake1Spawn);
     this.snake2 = new Snake(snake2Spawn.x, snake2Spawn.y, 'minus');
-    this.setupControls();
   }
 
   setupControls() {
@@ -584,6 +649,24 @@ class Game {
       // Prevent arrow keys from scrolling the page
       if (e.key.startsWith('Arrow')) {
         e.preventDefault();
+      }
+
+      if (this.gameState === 'question') {
+        if (e.key >= '0' && e.key <= '9') {
+          this.questionAnswer += e.key;
+          this.questionWrong = false;
+        } else if (e.key === 'Backspace') {
+          this.questionAnswer = this.questionAnswer.slice(0, -1);
+          this.questionWrong = false;
+        } else if (e.key === 'Enter' && this.questionAnswer.length > 0) {
+          if (parseInt(this.questionAnswer) === this.questionA * this.questionB) {
+            this.nextLevel();
+          } else {
+            this.questionWrong = true;
+            this.questionAnswer = '';
+          }
+        }
+        return;
       }
 
       this.keysHeld.add(e.key);
@@ -597,7 +680,7 @@ class Game {
   }
 
   handleInput() {
-    // Player 1 - Arrow keys
+    // Player 1 - Arrow keys (frozen if bar is full)
     if (this.player1.direction === null) {
       if (this.keysHeld.has('ArrowUp')) this.player1.setDirection('up');
       else if (this.keysHeld.has('ArrowDown')) this.player1.setDirection('down');
@@ -605,7 +688,7 @@ class Game {
       else if (this.keysHeld.has('ArrowRight')) this.player1.setDirection('right');
     }
 
-    // Player 2 - WASD
+    // Player 2 - WASD (frozen if bar is full)
     if (this.player2.direction === null) {
       if (this.keysHeld.has('w') || this.keysHeld.has('W')) this.player2.setDirection('up');
       else if (this.keysHeld.has('s') || this.keysHeld.has('S')) this.player2.setDirection('down');
@@ -617,30 +700,26 @@ class Game {
   checkCollisions() {
     // Check if either player's bar is depleted
     if (this.player1.bar <= 0) {
-      this.gameState = 'lost';
-      statusEl.textContent = 'Player 2 Wins! Press R to restart';
-      statusEl.style.color = '#9b59b6';
+      this.showQuestion('P1');
       return;
     }
     if (this.player2.bar <= 0) {
-      this.gameState = 'lost';
-      statusEl.textContent = 'Player 1 Wins! Press R to restart';
-      statusEl.style.color = '#3498db';
+      this.showQuestion('P2');
       return;
     }
 
-    // Check snake collisions with players
+    // Check snake collisions with players - use squared distance to avoid sqrt
     for (const snake of [this.snake1, this.snake2]) {
       for (const player of [this.player1, this.player2]) {
         const dx = player.x - snake.head.x;
         const dy = player.y - snake.head.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
+        const distSq = dx * dx + dy * dy;
 
         const cooldownKey = `${player.name}-${snake.type}`;
         const lastTouch = this.touchCooldown.get(cooldownKey) || 0;
         const now = performance.now();
 
-        if (dist < 0.7 && now - lastTouch > 500) {  // 500ms cooldown between hits
+        if (distSq < COLLISION_RADIUS_SQ && now - lastTouch > COLLISION_COOLDOWN_MS) {
           if (snake.type === 'plus') {
             player.addBar(20);  // Green snake adds 20 health
           } else {
@@ -680,13 +759,12 @@ class Game {
       const snake1Positions = new Set(this.snake1.segments.map(s => `${Math.round(s.x)},${Math.round(s.y)}`));
       const snake2Positions = new Set(this.snake2.segments.map(s => `${Math.round(s.x)},${Math.round(s.y)}`));
 
-      // Snake 1 chases the closest player, avoids snake 2
-      const dist1_s1 = Math.abs(this.player1.x - this.snake1.head.x) + Math.abs(this.player1.y - this.snake1.head.y);
-      const dist2_s1 = Math.abs(this.player2.x - this.snake1.head.x) + Math.abs(this.player2.y - this.snake1.head.y);
-      const target1 = dist1_s1 < dist2_s1
-        ? { x: Math.round(this.player1.x), y: Math.round(this.player1.y) }
-        : { x: Math.round(this.player2.x), y: Math.round(this.player2.y) };
-      this.snake1.update(deltaTime, target1, snake2Positions);
+      // Snake 1 (green/plus) flees from both players, avoids snake 2
+      const fleeTarget = this.snake1.findFleeTarget([
+        { x: Math.round(this.player1.x), y: Math.round(this.player1.y) },
+        { x: Math.round(this.player2.x), y: Math.round(this.player2.y) }
+      ], snake2Positions);
+      this.snake1.update(deltaTime, fleeTarget, snake2Positions);
 
       // Snake 2 chases the closest player, avoids snake 1
       const dist1_s2 = Math.abs(this.player1.x - this.snake2.head.x) + Math.abs(this.player1.y - this.snake2.head.y);
@@ -701,11 +779,12 @@ class Game {
 
     this.draw();
 
-    if (this.gameState === 'lost') {
-      // Don't update status here - it's set in checkCollisions
+    if (this.gameState === 'question') {
+      statusEl.textContent = `${this.loser === 'P1' ? 'Player 1' : 'Player 2'} must answer to continue!`;
+      statusEl.style.color = '#e74c3c';
     } else {
       const seconds = Math.floor(this.survivalTime / 1000);
-      statusEl.textContent = `P1: Arrows | P2: WASD | Green snake +20 HP | Red snake -5 HP | Time: ${seconds}s`;
+      statusEl.textContent = `Level ${this.level} | P1: Arrows | P2: WASD | Green +20 HP | Red -5 HP | Time: ${seconds}s`;
       statusEl.style.color = '#eee';
     }
 
@@ -720,38 +799,78 @@ class Game {
     this.player1.draw();
     this.player2.draw();
 
-    // Draw winner screen if game is over
-    if (this.gameState === 'lost') {
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    // Draw question screen
+    if (this.gameState === 'question') {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 36px Arial';
       ctx.textAlign = 'center';
 
-      const winner = this.player1.bar <= 0 ? 'Player 2' : 'Player 1';
-      const winnerColor = this.player1.bar <= 0 ? '#9b59b6' : '#3498db';
+      const winner = this.loser === 'P1' ? 'Player 2' : 'Player 1';
+      const winnerColor = this.loser === 'P1' ? '#9b59b6' : '#3498db';
+      const loserName = this.loser === 'P1' ? 'Player 1' : 'Player 2';
 
       ctx.fillStyle = winnerColor;
-      ctx.fillText(`${winner} Wins!`, canvas.width / 2, canvas.height / 2 - 20);
+      ctx.font = 'bold 36px Arial';
+      ctx.fillText(`${winner} Wins!`, canvas.width / 2, canvas.height / 2 - 80);
 
       ctx.fillStyle = '#fff';
-      ctx.font = '20px Arial';
-      ctx.fillText('Press R to play again', canvas.width / 2, canvas.height / 2 + 20);
+      ctx.font = '22px Arial';
+      ctx.fillText(`${loserName}, answer to unlock Level ${this.level + 1}:`, canvas.width / 2, canvas.height / 2 - 30);
+
+      ctx.font = 'bold 40px Arial';
+      ctx.fillText(`${this.questionA} x ${this.questionB} = ?`, canvas.width / 2, canvas.height / 2 + 20);
+
+      // Draw answer box
+      const boxWidth = 120;
+      const boxHeight = 50;
+      const boxX = canvas.width / 2 - boxWidth / 2;
+      const boxY = canvas.height / 2 + 40;
+      ctx.fillStyle = '#2c3e50';
+      ctx.fillRect(boxX, boxY, boxWidth, boxHeight);
+      ctx.strokeStyle = this.questionWrong ? '#e74c3c' : '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(boxX, boxY, boxWidth, boxHeight);
+
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 30px Arial';
+      ctx.fillText(this.questionAnswer || '_', canvas.width / 2, boxY + 35);
+
+      if (this.questionWrong) {
+        ctx.fillStyle = '#e74c3c';
+        ctx.font = '18px Arial';
+        ctx.fillText('Wrong! Try again.', canvas.width / 2, boxY + 75);
+      }
+
+      ctx.fillStyle = '#888';
+      ctx.font = '16px Arial';
+      ctx.fillText('Type your answer and press Enter', canvas.width / 2, boxY + (this.questionWrong ? 100 : 75));
+
       ctx.textAlign = 'left';
     }
   }
 
-  restart() {
+  showQuestion(loser: string) {
+    this.gameState = 'question';
+    this.loser = loser;
+    this.questionA = Math.floor(Math.random() * 5) + 1;
+    this.questionB = Math.floor(Math.random() * 5) + 1;
+    this.questionAnswer = '';
+    this.questionWrong = false;
+  }
+
+  nextLevel() {
+    this.level++;
     this.survivalTime = 0;
     this.touchCooldown.clear();
-    maze = generateMaze();
-    this.player1 = new Player(START.x, START.y, '#3498db', 'P1');
-    this.player2 = new Player(START2.x, START2.y, '#9b59b6', 'P2');
-    const snake1Spawn = findSnakeSpawn();
-    this.snake1 = new Snake(snake1Spawn.x, snake1Spawn.y, 'plus');
-    const snake2Spawn = findSecondSnakeSpawn(snake1Spawn);
-    this.snake2 = new Snake(snake2Spawn.x, snake2Spawn.y, 'minus');
+    this.initializeGame();
+    this.gameState = 'playing';
+  }
+
+  restart() {
+    this.level = 1;
+    this.survivalTime = 0;
+    this.touchCooldown.clear();
+    this.initializeGame();
     this.gameState = 'playing';
   }
 
